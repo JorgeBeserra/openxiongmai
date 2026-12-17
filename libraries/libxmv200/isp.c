@@ -19,6 +19,7 @@
 #include <pthread.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -94,7 +95,9 @@ static int vi_window(const struct xmv200_isp_chn *c,
    * window twice (at +0x40, and at +0x98 a line down), the receiver it
    * takes (+0xc0/+0xc4) and +0x08 */
   if (cur_chip->vi_mu) {
-    r |= xmv200_reg_write(b + 0x40, c->x0);
+    /* (a DVP channel: its first window from 0, the second from its
+     * cut, as the vendor's X6S-WEQ-H: 0, 0x782 and 2, 0x782) */
+    r |= xmv200_reg_write(b + 0x40, c->mode && c->mode->attr.dvp ? 0 : c->x0);
     r |= xmv200_reg_write(b + 0x44, c->x0 + t->width);
     r |= xmv200_reg_write(b + 0x48, c->y0);
     r |= xmv200_reg_write(b + 0x4c, c->y0 + t->height + 1);
@@ -505,11 +508,44 @@ void xmv200_isp_set_wb(uint32_t chn, const uint32_t g[3]) {
 /* isp.ko's frame wait: the return value has a bit per channel with a new
  * frame. The XM535's offline BPU takes a channel's frame only after the
  * exposure for it (0x4964/0x4965) came, as the vendor AE sends it. */
+static void isp_replay(uint32_t c) {
+  static uint32_t buf[1024];
+
+  if (c >= 2)
+    return;
+  for (int i = 0; i < xmv200_isp_xm232_replay_n[c]; i++) {
+    memset(buf, 0, sizeof(buf));
+    memcpy(buf, xmv200_isp_xm232_replay[c][i].w,
+           sizeof(xmv200_isp_xm232_replay[c][i].w));
+    buf[0] = c;
+    ioctl(isp_fd, xmv200_isp_xm232_replay[c][i].cmd, buf);
+  }
+}
+
 static void *isp_frames(void *p) {
-  uint32_t arg[3];
+  uint32_t arg[3] = {0, 0, 0};
+  /* XM232 (vendor isp.ko): a wait per channel, as the vendor's own thread
+   * per channel, and after each frame its per-frame blocks again */
+  const char *rp = getenv("XMV200_ISP_REPLAY");
+  int replay = cur_chip && cur_chip->vi_mu && !(rp && *rp == '0');
+  uint32_t wc = 0;
 
   while (isp_running) {
-    int r = ioctl(isp_fd, ISP_WAIT_FRAME, arg);
+    int r;
+
+    if (replay) {
+      arg[0] = arg[1] = 0;
+      arg[2] = wc;
+    }
+    r = ioctl(isp_fd, ISP_WAIT_FRAME, arg);
+    if (replay) {
+      if (r > 0)
+        isp_replay(wc);
+      if (++wc >= (uint32_t)(cur_cfg.n_chn < 2 ? 1 : 2))
+        wc = 0;
+      if (r > 0)
+        r = 1 << (r - 1);
+    }
 
     if (r < 0) {
       usleep(20000);

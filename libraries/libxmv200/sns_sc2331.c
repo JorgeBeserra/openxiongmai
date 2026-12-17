@@ -501,3 +501,95 @@ const struct xmv200_sns_drv xmv200_sns_sc2331_xm533 = {
     .set_flip = set_flip,
     .run = run,
 };
+
+/* ---- XM232 ---- */
+
+/*
+ * The XM232's libsns (isp of the X6S-WEQ-H V5.02.C01, two SC2331 on one
+ * board) has two 2-lane MIPI tables (sns_sc2331_xm232_regs.c): the same
+ * registers, then a frame-sync tail that differs in 0x3222 = 1 alone. Which
+ * channel gets which is not traced yet: channel 1 takes the one with
+ * 0x3222 (as channel 1 is the SC2336's master on the XM232). Unsynced, the
+ * table without the tail. The AE functions are the XM530V200's.
+ */
+extern const struct xmv200_sns_reg xm232_sc2331_mipi[126],
+    xm232_sc2331_mipi_a[131], xm232_sc2331_mipi_b[130], xm232_sc2331_dvp[139];
+
+static const struct xmv200_sns_mode xm232_modes[] = {
+    {"1080p mipi, frame sync", {0, 0, 0, 0, 0x11, 0, 1, 0, 0, 2},
+     xm232_sc2331_mipi_a, N(xm232_sc2331_mipi_a)},
+    MODE("1080p mipi", 0, 0, xm232_sc2331_mipi),
+    MODE("1080p dvp", 1, 0, xm232_sc2331_dvp),
+};
+
+static void xm232_init(const struct xmv200_sns_dev *d,
+                       const struct xmv200_sns_mode *m,
+                       const struct xmv200_sns_attr *a) {
+  struct xmv200_sns_mode t = *m;
+
+  /* the X6S-WEQ-H's pair, as its vendor isp sets it (reference run on the
+   * board): the MIPI sensor with the master tail (0x3222 = 1, 0x3224 =
+   * 0x92), the DVP one its slave: its table, then 0x3224 = 0x82 before
+   * streaming */
+  if (a->dvp) {
+    t.n = m->n - 1; /* all but 0x0100 = 1 */
+    init(d, &t, a);
+    if (a->sync)
+      w(d, 0x3224, 0x82);
+    w(d, 0x0100, 0x01);
+    return;
+  }
+  init(d, &t, a);
+}
+
+/* the XM232's frame timing, as its SC2336's (sns_sc2336.c xm232_set_fps):
+ * the frame length stays 1125 lines (2250 for two synced cameras), the
+ * frame rate goes in the line length (5280 at 12 fps); the ISP's
+ * timing generator is set for 1125 lines */
+static void xm232_set_fps(const struct xmv200_sns_dev *d,
+                          const struct xmv200_sns_attr *a, uint32_t fps,
+                          struct xmv200_sns_ae *ae) {
+  uint32_t hts = fps == 12 ? 5280 : 66000 / (fps ? fps : 1);
+  uint32_t vts = a->vmode == 0x11 ? 2250 : 1125;
+
+  /* MIPI master beside the DVP slave: both at the tables' 2640 x 1125
+   * (25 fps each, vi_mu.ko takes them in turn), as the vendor runs them */
+  if (a->dvp || a->sync) {
+    hts = 0xa50;
+    vts = 0x465;
+  }
+  ae->full_lines = vts;
+  ae->max_lines = vts - 7;
+  clamp_exposure(d, ae);
+  w(d, 0x320c, hts >> 8);
+  w(d, 0x320d, hts & 0xff);
+  w(d, 0x320e, vts >> 8);
+  w(d, 0x320f, vts & 0xff);
+  if (d->chn < MAX_CHN)
+    st[d->chn].vts = vts;
+}
+
+/* frame length moves only with the frame rate */
+static void xm232_set_vts(const struct xmv200_sns_dev *d, uint32_t vts,
+                          struct xmv200_sns_ae *ae) {
+  (void)d;
+  (void)vts;
+  (void)ae;
+}
+
+const struct xmv200_sns_drv xmv200_sns_sc2331_xm232 = {
+    .name = "SC2331",
+    .family = "xm232",
+    .exp_shift = 1,
+    .modes = xm232_modes,
+    .n_modes = N(xm232_modes),
+    .init = xm232_init,
+    .ae_default = ae_default,
+    .set_fps = xm232_set_fps,
+    .set_vts = xm232_set_vts,
+    .set_exposure = set_exposure,
+    .again_calc = again_calc,
+    .dgain_calc = dgain_calc,
+    .set_gain = set_gain,
+    .set_flip = set_flip,
+};

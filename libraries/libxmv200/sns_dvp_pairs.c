@@ -8,6 +8,7 @@
 
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2336_x2wq2;
 extern const struct xmv200_sns_tuning xmv200_tuning_sc2336p_dvp_pair;
+extern const struct xmv200_sns_tuning xmv200_tuning_sc2331_xm232_dvp_pair;
 
 const struct xmv200_sns xmv200_dvp_pairs[] = {
     /* the X2-WQ2's wide lens, beside its zoom lens on DVP */
@@ -15,5 +16,8 @@ const struct xmv200_sns xmv200_dvp_pairs[] = {
     /* an SC2336P on one MIPI lane beside a DVP one (the IPG-X6C-WEQ's):
      * derived, tools/xmv200-capture/derive_pair.py */
     {0x9b3a, "SC2336P", &xmv200_tuning_sc2336p_dvp_pair},
+    /* the XM232 X6S-WEQ-H's SC2331 on two MIPI lanes beside its DVP one:
+     * provisional (sns_sc2331_xm232_dvp_pair_tuning.c) */
+    {0xcb5c, "SC2331", &xmv200_tuning_sc2331_xm232_dvp_pair},
 };
 const int xmv200_n_dvp_pairs = sizeof(xmv200_dvp_pairs) / sizeof(xmv200_dvp_pairs[0]);

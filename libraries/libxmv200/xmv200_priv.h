@@ -217,4 +217,14 @@ extern const struct xmv200_sns *xmv200_sns_pairs;
 extern int xmv200_sns_n_pairs;
 int xmv200_tunings_load(const char *family);
 
+void xmv200_env_words(const char *name, uint32_t *w, int n);
+
+/* XM232: the vendor isp's per-frame blocks, one set per channel */
+struct xmv200_isp_replay {
+  uint32_t cmd;
+  uint32_t w[32];
+};
+extern const struct xmv200_isp_replay xmv200_isp_xm232_replay[2][14];
+extern const int xmv200_isp_xm232_replay_n[2];
+
 #endif
