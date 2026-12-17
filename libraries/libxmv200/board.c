@@ -11,6 +11,7 @@
  */
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
@@ -247,6 +248,9 @@ struct vpss_rec {
 
 #define MOD_VPSS 8
 #define MOD_VENC 7
+/* the V5.02 venc.ko's channel settings, sent after VI's binds */
+static uint32_t v502[XMV200_MAX_STREAMS][66];
+static int n_v502;
 #define MOD_VI 0x10
 
 /* vi.ko (no VPSS): its channels scale the ISP's output; 80-byte records
@@ -1155,6 +1159,10 @@ static int layout_start(const struct xmv200_layout *l,
   fd_vpss = no_vpss ? -1 : open_dev("/dev/vpss");
   fd_sys = open_dev("/dev/sys");
   fd_venc = open_dev("/dev/venc_info");
+  {
+    extern int xmv200_venc_shared_fd;
+    xmv200_venc_shared_fd = fd_venc;
+  }
   fd_rgn = open_dev("/dev/rgn");
   fd_hevc = open_dev("/dev/h265");
   fd_vb = open_dev("/dev/vb");
@@ -1202,11 +1210,23 @@ static int layout_start(const struct xmv200_layout *l,
   /* XM232: the first stream goes to VENC online through vi_mu.ko's line
    * buffer; the others' pictures, all sensors' in one, from compressed
    * pools (the vendor's: two buffers each) */
-  for (int s = 1; chip->vi_mu && s < b->n_streams; s++)
+  /* XMV200_PTZ=1 (vi_mu.ko mode 0, no splice): sensor 1's channels alone
+   * to VENC, every stream from a pool */
+  int ptz = getenv("XMV200_PTZ") != NULL;
+  /* XMV200_VB_BUFS: buffers a pool. With two, the encoder holding one
+   * picture leaves VI a single buffer, and a frame that ends while that
+   * one is still queued is dropped (on the A28's PTZ, VBFail took 12.5
+   * fps down to about 8; with four, none) */
+  uint32_t nbufs = getenv("XMV200_VB_BUFS") ?
+      strtoul(getenv("XMV200_VB_BUFS"), NULL, 0) : ptz ? 4 : 2;
+
+  if (nbufs < 2 || nbufs > 8)
+    nbufs = 2;
+  for (int s = ptz ? 0 : 1; chip->vi_mu && s < b->n_streams; s++)
     pools[np++] = (struct xmv200_vb_pool){
         b->stream[s].width * b->stream[s].height *
             popcount(b->stream[s].groups) * 3 / 2,
-        2};
+        nbufs};
   if (chip->vi_mu) {
     if (np && xmv200_vb_init_comp(pools, np, 1)) {
       fprintf(stderr, "libxmv200: vb pools failed\n");
@@ -1275,6 +1295,7 @@ static int layout_start(const struct xmv200_layout *l,
   ioctl(fd_venc, 0x4900, 0);
   /* XM232: its channels' settings as its vendor encoder leaves them: none
    * but the struct's version */
+  n_v502 = 0;
   for (int s = 0; chip->vi_mu && s < b->n_streams; s++) {
     uint32_t cfg[0x1a0 / 4];
 
@@ -1282,8 +1303,39 @@ static int layout_start(const struct xmv200_layout *l,
     cfg[0] = s;
     cfg[0x19c / 4] = 0x20250902;
     if (ioctl(fd_venc, 0x41a04901, cfg) < 0) {
-      fprintf(stderr, "libxmv200: venc chn %d settings failed\n", s);
-      return -1;
+      /* the X6S-WEQ-H V5.02.C01's venc.ko (March 2025) has no such
+       * command: its channels are made with the 66-word one, as its Sofia
+       * does (traced on the board): {chn, 1, type, w, h, type, .., stream
+       * buffer, .., 1, .., w, h at 41/42, then its rate control} */
+      uint32_t c66[66];
+      uint32_t h = b->stream[s].height * popcount(b->stream[s].groups);
+      const char *pt = getenv("XMV200_VENC_PT");
+
+      memset(c66, 0, sizeof(c66));
+      c66[0] = s;
+      c66[1] = 1;
+      c66[2] = c66[5] = pt ? strtoul(pt, NULL, 0) : 0x60;
+      c66[3] = c66[41] = b->stream[s].width;
+      c66[4] = c66[42] = h;
+      c66[8] = b->stream[s].stream_buf;
+      c66[10] = 1;
+      c66[48] = 0x01010000;
+      c66[53] = 1;
+      c66[55] = 0x22;
+      c66[56] = 0x2f;
+      c66[57] = b->fps * 2 + 1 < 0x19 ? b->fps * 2 + 1 : 0x19;
+      c66[62] = 1;
+      c66[63] = 0x100000;
+      c66[64] = c66[65] = 0x19;
+      /* made once VI's channels are bound, as its Sofia does */
+      {
+        char nm[32];
+        snprintf(nm, sizeof(nm), "XMV200_C66_%d", s);
+        xmv200_env_words(nm, c66, 66);
+      }
+      if (s < XMV200_MAX_STREAMS)
+        memcpy(v502[s], c66, sizeof(c66));
+      n_v502 = s + 1;
     }
   }
   for (int s = 0; !no_vpss && s < b->n_streams; s++) {
@@ -1308,6 +1360,10 @@ static int layout_start(const struct xmv200_layout *l,
       return -1;
   }
 
+  /* (XMV200_EXT_ISP: the vendor's isp program runs the sensors and the ISP;
+   * here only VI, its binds and VENC, as its Sofia) */
+  if (getenv("XMV200_EXT_ISP"))
+    goto ext_isp;
   /* clocks: the sensors' (XM530V200; the XM535's module loader sets them),
    * the ISP out of reset, the ISP's PLL */
   /* (XM232's 0x74 is the encoder's clock, which its module loader sets) */
@@ -1361,12 +1417,20 @@ static int layout_start(const struct xmv200_layout *l,
     fprintf(stderr, "libxmv200: isp start failed\n");
     return -1;
   }
+ext_isp:
+  /* XMV200_EXT_ISP=N (N > 1): N seconds for the vendor's isp, started after
+   * the resets above, to set up before the VI channels, as under its Sofia */
+  if (getenv("XMV200_EXT_ISP") && atoi(getenv("XMV200_EXT_ISP")) > 1)
+    sleep(atoi(getenv("XMV200_EXT_ISP")));
 
   /* XM232: vi_mu.ko's channels, three per sensor (sensor k's output o is
    * channel 3k + o), each sensor's picture scaled to the stream's and
    * spliced with the other sensors' (mode 3); stream o's channel bound to
    * VENC channel o */
-  for (int k = 0; chip->vi_mu && k < n; k++)
+  /* XMV200_PTZ: sensor 0's channels go nowhere; enabled, they hold the
+   * pools' buffers that sensor 1's need (XMV200_PTZ_ALLCHN keeps them) */
+  for (int k = ptz && !getenv("XMV200_PTZ_ALLCHN") ? 1 : 0;
+       chip->vi_mu && k < n; k++)
     for (int s = 0; s < b->n_streams && s < 3; s++) {
       uint32_t chn = 3 * k + s, a[20] = {0, chn, 0, 0, 0, 0,
                                          b->isp.tuning->width,
@@ -1382,12 +1446,26 @@ static int layout_start(const struct xmv200_layout *l,
       }
     }
   for (int s = 0; chip->vi_mu && s < b->n_streams && s < 3; s++) {
-    uint32_t bind[20] = {0, s, 0, 0, MOD_VENC, 0, s, 1};
+    uint32_t bind[20] = {0, (ptz ? 3 : 0) + s, 0, 0, MOD_VENC, 0, s, 1};
+    uint32_t sysc[3] = {0x10, 0, 0};
 
     if (ioctl(fd_vi, VI_BIND, bind) < 0) {
       fprintf(stderr, "libxmv200: vi bind %d failed\n", s);
       return -1;
     }
+    if (n_v502)
+      ioctl(fd_sys, 0x400c5300, sysc);
+  }
+  /* the V5.02 venc.ko's channels, after the binds (its Sofia's order) */
+  for (int s = 0; s < n_v502; s++) {
+    uint32_t sysc[3] = {0x10, 0, 0};
+
+    if (ioctl(fd_venc, 0x41084901, v502[s]) < 0) {
+      fprintf(stderr, "libxmv200: venc chn %d create failed\n", s);
+      return -1;
+    }
+    ioctl(fd_sys, 0x400c5300, sysc);
+    fprintf(stderr, "libxmv200: venc chn %d made the V5.02 way\n", s);
   }
 
   /* without VPSS: a VI channel per stream, scaling the ISP's picture, and

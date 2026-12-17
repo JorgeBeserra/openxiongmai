@@ -128,7 +128,7 @@ int xmv200_jpeg_create(struct xmv200_jpeg **pj, uint32_t max_width,
       return -1;
     }
   }
-  if (
+  if (!(j->xm232 && !getenv("XMV200_JPEG_HW")) &&
       xmv200_mmz_alloc(&j->buf, "jpeg_stream",
                        SCAN_ROOM + max_width * max_height + 0x10000, 0)) {
     xmv200_jpeg_destroy(j);
@@ -262,11 +262,218 @@ static int h1_encode(struct xmv200_jpeg *j, const struct xmv200_frame *f,
   return n;
 }
 
-int xmv200_jpeg_encode(struct xmv200_jpeg *j, const struct xmv200_frame *f,
-                       int quality, uint8_t *out, int cap) {
-  uint8_t q[2][64];
-  uint32_t status = 0, len, scale;
+/*
+ * XM232: the snapshot in software. The engine's scan (+0x08c 2 on an IDR
+ * picture) came out on the X6S-WEQ-H (vendor venc.ko/hevc.ko, the pictures
+ * from compressed VB pools) as runs of zeros between pieces of a bit
+ * stream, no decoder reading past the first macroblock; so the CPU encodes
+ * the picture, read through /dev/mem (a compressed pool's view reads back
+ * plain NV12), as a baseline 4:2:0 JFIF with Annex K's Huffman tables.
+ * XMV200_JPEG_HW=1 takes the engine's again.
+ *
+ * The DCT is Arai, Agui and Nakajima's in 8-bit fixed point; its output
+ * scale goes into the quantisers' reciprocals.
+ */
+struct bits {
+  uint8_t *p, *end;
+  uint32_t acc;
   int n;
+};
+
+static void put_bits(struct bits *b, uint32_t code, int len) {
+  b->acc = b->acc << len | (code & ((1u << len) - 1));
+  b->n += len;
+  while (b->n >= 8) {
+    uint8_t c = b->acc >> (b->n - 8);
+
+    b->n -= 8;
+    if (b->p < b->end)
+      *b->p++ = c;
+    if (c == 0xff && b->p < b->end)
+      *b->p++ = 0;
+  }
+}
+
+/* code and length per symbol, from the DHT segment's four tables */
+struct huff {
+  uint16_t code[256];
+  uint8_t len[256];
+};
+static struct huff hdc[2], hac[2];
+
+static void huff_tables(void) {
+  const uint8_t *p = dht + 4;
+
+  if (hdc[0].len[0])
+    return;
+  for (int t = 0; t < 4; t++) {
+    int cls = p[0] >> 4, id = p[0] & 15, n = 0, code = 0;
+    const uint8_t *cnt = p + 1, *val = p + 17;
+    struct huff *h = cls ? &hac[id & 1] : &hdc[id & 1];
+
+    for (int l = 1; l <= 16; l++) {
+      for (int i = 0; i < cnt[l - 1]; i++, n++) {
+        h->code[val[n]] = code++;
+        h->len[val[n]] = l;
+      }
+      code <<= 1;
+    }
+    p = val + n;
+  }
+}
+
+#define AAN_FIX(x) ((int32_t)((x) * 256 + 0.5))
+#define AAN_MUL(a, k) (((a) * (k)) >> 8)
+
+static void fdct(int32_t *d) {
+  for (int pass = 0; pass < 2; pass++)
+    for (int i = 0; i < 8; i++) {
+      int32_t *p = pass ? d + i : d + 8 * i;
+      int s = pass ? 8 : 1;
+      int32_t t0 = p[0] + p[7 * s], t7 = p[0] - p[7 * s];
+      int32_t t1 = p[s] + p[6 * s], t6 = p[s] - p[6 * s];
+      int32_t t2 = p[2 * s] + p[5 * s], t5 = p[2 * s] - p[5 * s];
+      int32_t t3 = p[3 * s] + p[4 * s], t4 = p[3 * s] - p[4 * s];
+      int32_t t10 = t0 + t3, t13 = t0 - t3, t11 = t1 + t2, t12 = t1 - t2;
+      int32_t z1, z2, z3, z4, z5, z11, z13;
+
+      p[0] = t10 + t11;
+      p[4 * s] = t10 - t11;
+      z1 = AAN_MUL(t12 + t13, AAN_FIX(0.707106781));
+      p[2 * s] = t13 + z1;
+      p[6 * s] = t13 - z1;
+      t10 = t4 + t5;
+      t11 = t5 + t6;
+      t12 = t6 + t7;
+      z5 = AAN_MUL(t10 - t12, AAN_FIX(0.382683433));
+      z2 = AAN_MUL(t10, AAN_FIX(0.541196100)) + z5;
+      z4 = AAN_MUL(t12, AAN_FIX(1.306562965)) + z5;
+      z3 = AAN_MUL(t11, AAN_FIX(0.707106781));
+      z11 = t7 + z3;
+      z13 = t7 - z3;
+      p[5 * s] = z13 + z2;
+      p[3 * s] = z13 - z2;
+      p[s] = z11 + z4;
+      p[7 * s] = z11 - z4;
+    }
+}
+
+/* 65536 over each quantiser times the DCT's scale, natural order */
+static void recips(uint8_t q[2][64], uint32_t r[2][64]) {
+  static const double aan[8] = {1.0,         1.387039845, 1.306562965,
+                                1.175875602, 1.0,         0.785694958,
+                                0.541196100, 0.275899379};
+
+  for (int t = 0; t < 2; t++)
+    for (int i = 0; i < 64; i++)
+      r[t][i] = 65536.0 / (q[t][i] * aan[i >> 3] * aan[i & 7] * 8.0) + 0.5;
+}
+
+static void block(struct bits *b, int32_t *d, const uint32_t *r, int t,
+                  int32_t *dc) {
+  int32_t v[64];
+  int run = 0, last = 0;
+
+  fdct(d);
+  for (int i = 0; i < 64; i++) {
+    int32_t x = d[zigzag[i]];
+    uint32_t m = x < 0 ? -x : x;
+
+    m = (m * r[zigzag[i]] + 32768) >> 16;
+    v[i] = x < 0 ? -(int32_t)m : (int32_t)m;
+    if (v[i])
+      last = i;
+  }
+  /* a value's category and its bits: one's complement when negative */
+  for (int i = 0; i < 64; i++) {
+    int32_t x = i ? v[i] : v[0] - *dc;
+    uint32_t m = x < 0 ? -x : x;
+    int cat = 0;
+
+    if (i && !x) {
+      if (i > last) {
+        put_bits(b, hac[t].code[0x00], hac[t].len[0x00]); /* EOB */
+        break;
+      }
+      run++;
+      continue;
+    }
+    while (m >> cat)
+      cat++;
+    if (x < 0)
+      x--;
+    if (!i) {
+      put_bits(b, hdc[t].code[cat], hdc[t].len[cat]);
+      *dc = v[0];
+    } else {
+      while (run > 15) {
+        put_bits(b, hac[t].code[0xf0], hac[t].len[0xf0]); /* ZRL */
+        run -= 16;
+      }
+      put_bits(b, hac[t].code[run << 4 | cat], hac[t].len[run << 4 | cat]);
+      run = 0;
+    }
+    if (cat)
+      put_bits(b, x, cat);
+  }
+}
+
+/* XM232: a picture of a compressed VB pool is given at its stored
+ * address, which reads back compressed (6 bytes kept of 8); the zone's
+ * decompression windows (0x100e8000, 0x100e9000) show it plain at
+ * view + (phys - start) * 8 / 6, start and view in the window's +0x14 and
+ * +0x0c (mmz.ko sets them at load) */
+static uint32_t comp_view(uint32_t phys) {
+  static uint32_t start, view, end;
+  static int known;
+
+  if (!known) {
+    uint32_t lim = 0;
+
+    known = 1;
+    if (!xmv200_venc_xm232() || xmv200_reg_read(0x100e8014, &start) ||
+        xmv200_reg_read(0x100e800c, &view) ||
+        xmv200_reg_read(0x100e8010, &lim) || !view || lim <= view)
+      start = view = 0;
+    else
+      end = start + (lim - view) / 8 * 6;
+    if (view)
+      fprintf(stderr, "libxmv200: compressed pictures read through %08x "
+              "(from %08x to %08x)\n", view, start, end);
+  }
+  if (!view || phys < start || phys >= end)
+    return phys;
+  return view + (phys - start) / 6 * 8 + (phys - start) % 6 * 8 / 6;
+}
+
+int xmv200_frame_copy(const struct xmv200_frame *f, uint8_t *dst,
+                      uint32_t cap) {
+  uint32_t h = f->height, s = f->stride, ylen = s * h,
+           clen = s * ((h + 1) / 2), pg = sysconf(_SC_PAGESIZE);
+  uint32_t y = comp_view(f->y), c = comp_view(f->c);
+  uint32_t yoff = y & (pg - 1), coff = c & (pg - 1);
+  uint8_t *my = MAP_FAILED, *mc = MAP_FAILED;
+  int mem;
+
+  if (ylen + clen > cap || (mem = open("/dev/mem", O_RDONLY | O_SYNC)) < 0)
+    return -1;
+  my = mmap(NULL, ylen + yoff, PROT_READ, MAP_SHARED, mem, y - yoff);
+  mc = mmap(NULL, clen + coff, PROT_READ, MAP_SHARED, mem, c - coff);
+  close(mem);
+  if (my != MAP_FAILED && mc != MAP_FAILED) {
+    /* uncached: read once, in order */
+    memcpy(dst, my + yoff, ylen);
+    memcpy(dst + ylen, mc + coff, clen);
+  }
+  if (my != MAP_FAILED)
+    munmap(my, ylen + yoff);
+  if (mc != MAP_FAILED)
+    munmap(mc, clen + coff);
+  return my == MAP_FAILED || mc == MAP_FAILED ? -1 : (int)(ylen + clen);
+}
+
+static void quantisers(int quality, uint8_t q[2][64]) {
+  uint32_t scale;
 
   if (quality < 1)
     quality = 1;
@@ -279,6 +486,80 @@ int xmv200_jpeg_encode(struct xmv200_jpeg *j, const struct xmv200_frame *f,
 
       q[t][i] = v < 1 ? 1 : v > 255 ? 255 : v;
     }
+}
+
+static int sw_scan(const uint8_t *pic, uint32_t w, uint32_t h, uint32_t s,
+                   uint8_t q[2][64], uint8_t *out, int n, int cap);
+
+int xmv200_jpeg_nv12(const uint8_t *pic, uint32_t width, uint32_t height,
+                     uint32_t stride, int quality, uint8_t *out, int cap) {
+  uint8_t q[2][64];
+  int n;
+
+  quantisers(quality, q);
+  if ((n = header(out, cap, q, width, height, 0)) < 0)
+    return -1;
+  return sw_scan(pic, width, height, stride, q, out, n, cap);
+}
+
+/* NV12, chroma right after the luma's h rows of s bytes */
+static int sw_scan(const uint8_t *pic, uint32_t w, uint32_t h, uint32_t s,
+                   uint8_t q[2][64], uint8_t *out, int n, int cap) {
+  uint32_t r[2][64], ylen = s * h;
+  int32_t dc[3] = {0}, d[64];
+  struct bits b = {out + n, out + cap - 2, 0, 0};
+
+  huff_tables();
+  recips(q, r);
+  for (uint32_t my_ = 0; my_ < h; my_ += 16)
+    for (uint32_t mx = 0; mx < w; mx += 16) {
+      /* four luma blocks, then Cb and Cr; edges repeat the last pixel */
+      for (int k = 0; k < 4; k++) {
+        for (int i = 0; i < 64; i++) {
+          uint32_t y = my_ + (k >> 1) * 8 + (i >> 3),
+                   x = mx + (k & 1) * 8 + (i & 7);
+
+          d[i] = pic[(y < h ? y : h - 1) * s + (x < w ? x : w - 1)] - 128;
+        }
+        block(&b, d, r[0], 0, &dc[0]);
+      }
+      for (int c = 0; c < 2; c++) {
+        for (int i = 0; i < 64; i++) {
+          uint32_t y = my_ / 2 + (i >> 3), x = mx / 2 + (i & 7);
+
+          y = y < (h + 1) / 2 ? y : (h + 1) / 2 - 1;
+          x = x < (w + 1) / 2 ? x : (w + 1) / 2 - 1;
+          d[i] = pic[ylen + y * s + 2 * x + c] - 128;
+        }
+        block(&b, d, r[1], 1, &dc[1 + c]);
+      }
+    }
+  put_bits(&b, 0x7f, 7); /* the last byte filled with ones */
+  if (b.p >= b.end)
+    return -1;
+  *b.p++ = 0xff;
+  *b.p++ = 0xd9;
+  return b.p - out;
+}
+
+int xmv200_jpeg_encode(struct xmv200_jpeg *j, const struct xmv200_frame *f,
+                       int quality, uint8_t *out, int cap) {
+  uint8_t q[2][64];
+  uint32_t status = 0, len;
+  int n;
+
+  quantisers(quality, q);
+  if (j->xm232 && !getenv("XMV200_JPEG_HW")) {
+    uint32_t size = f->stride * (f->height + (f->height + 1) / 2);
+    uint8_t *pic = malloc(size);
+
+    n = pic && xmv200_frame_copy(f, pic, size) > 0
+            ? xmv200_jpeg_nv12(pic, f->width, f->height, f->stride, quality,
+                               out, cap)
+            : -1;
+    free(pic);
+    return n;
+  }
   if (f->width * f->height + SCAN_ROOM > j->buf.size ||
       (n = header(out, cap, q, f->width, f->height, j->xm232)) < 0)
     return -1;

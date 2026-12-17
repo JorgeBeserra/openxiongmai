@@ -460,7 +460,9 @@ void xmv200_ae_frame(const struct xmv200_frame *f) {
   unsigned k;
   int changed = 0;
 
-  if (!n_sns || mem_fd < 0 || f->chn >= XMV200_MAX_STREAMS)
+  /* XMV200_EXT_ISP: the vendor's isp program runs the AE */
+  if (!n_sns || mem_fd < 0 || f->chn >= XMV200_MAX_STREAMS ||
+      getenv("XMV200_EXT_ISP"))
     return;
   k = count[f->chn]++;
   /* statistics: an AE step every other frame of the sensor's stream */

@@ -34,6 +34,16 @@ static const struct xmv200_reg xm530v200_dvp_pads[] = {
     {0x100203ac, 0x88}, {0x100203b4, 0x88}, {0x100203c0, 0x02},
 };
 
+/* XM232 X6S-WEQ-H: the DVP input of its second SC2331, as the stock isp
+ * muxes it (V5.02.C01, the function at 0x29e30): GPIO38/39 (0x98/0x9c),
+ * the data and sync pads 0x140-0x15c and 0x16c, and 0x170 */
+static const struct xmv200_reg xm232_dvp_pads[] = {
+    {0x10020098, 0x82},   {0x1002009c, 0x82},   {0x10020140, 0x4000},
+    {0x10020144, 0x4000}, {0x10020148, 0x4000}, {0x1002014c, 0x4000},
+    {0x10020150, 0x4000}, {0x10020154, 0x4000}, {0x10020158, 0x4000},
+    {0x1002015c, 0x4000}, {0x1002016c, 0x4000}, {0x10020170, 0x4000},
+};
+
 #define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
 static const struct xmv200_chip chips[] = {
@@ -149,6 +159,8 @@ static const struct xmv200_chip chips[] = {
         .vi_mu = 1,
         .vicu_step = 0x1000,
         .n_chn_enable = 3,
+        .dvp_pads = xm232_dvp_pads,
+        .n_dvp_pads = N(xm232_dvp_pads),
     },
 };
 

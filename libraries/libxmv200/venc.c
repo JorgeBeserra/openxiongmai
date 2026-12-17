@@ -41,6 +41,24 @@
 #include "xmv200.h"
 #include "xmv200_priv.h"
 
+
+/* test hook: "i=v,i=v" from the environment into words w[0..n) */
+void xmv200_env_words(const char *name, uint32_t *w, int n) {
+  const char *e = getenv(name);
+
+  while (e && *e) {
+    char *end;
+    unsigned long i = strtoul(e, &end, 0);
+
+    if (*end != '=')
+      return;
+    unsigned long v = strtoul(end + 1, &end, 0);
+    if (i < (unsigned long)n)
+      w[i] = v;
+    e = *end == ',' ? end + 1 : NULL;
+  }
+}
+
 #define VENC_GET_FRAME 0xc0284902
 #define VENC_RELEASE_FRAME 0x40284903
 /* XM535: {chn, picture, w, h, ...}: rgn.ko's overlays (formats 4, 5) and
@@ -50,6 +68,9 @@
 #define VENC_OSD 0x40284905
 
 static int venc_fd = -1; /* /dev/venc_info */
+/* board.c's own /dev/venc_info, the one its channels were made on: the
+ * vendor reads frames on that same file (V5.02 venc.ko) */
+int xmv200_venc_shared_fd = -1;
 #define HEVC_LOCK 0x4803
 #define HEVC_UNLOCK 0x4804
 #define HEVC_RESET 0x40044806
@@ -1237,7 +1258,8 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
   } else if (e->map == MAP_XM232) {
     /* VENC channel 0's pictures come online, line by line, from vi_mu.ko's
      * line buffer: the job waits for the lines (+0x0e0, +0x0f8) */
-    uint32_t online = f->chn == 0, k = v->frame % v->gop;
+    uint32_t online = f->chn == 0 && !getenv("XMV200_PTZ"),
+             k = v->frame % v->gop;
     static const uint8_t ramp[] = {0, 0x21, 0x42, 0x43, 0x44};
 
     reg(v, 0x088, !idr);
@@ -1261,7 +1283,16 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
     reg(v, 0x408, idr ? 0 : 0x31cf0000 | ramp[k - 1 < 4 ? k - 1 : 4]);
     /* the codec: no register says it but the rate control's +0x3c8 and an
      * H.264 slice header's bits past its last whole byte */
-    reg(v, 0x3c8, v->avc ? 0x29 : 0x1e);
+    /* +0x3c8..+0x3cc: the bounds the engine keeps each macroblock's QP in
+     * (the vendor's: the picture's QP and up to 5 above). Fixed at 41..51
+     * (H.264) they held every picture there whatever the rate control said:
+     * a 1080p IDR of 27 KB at 2 Mbit/s asked. */
+    {
+      uint32_t q = idr ? v->qp_i : v->qp;
+
+      reg(v, 0x3c8, q);
+      reg(v, 0x3cc, q + 5 > 51 ? 51 : q + 5);
+    }
     reg(v, 0x52c, hdr_bits);
     reg(v, 0x530, hdr_nbits);
     /* a snapshot: the engine's JPEG of the same source, to jphys */
@@ -1269,6 +1300,45 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
     reg(v, 0x5fc, v->jq ? v->jphys : 0);
     reg(v, 0x5d4, v->jq ? v->jroom : 0);
     reg(v, 0x40c, idr ? 0 : (k - 1 < 8 ? k - 1 : 8) << 25);
+    /* XMV200_REGS="off=val,...": registers of the job's list overridden
+     * (tests against the vendor's) */
+    {
+      static int nx = -1;
+      static uint32_t xo[32], xv[32];
+
+      if (nx < 0) {
+        const char *q = getenv("XMV200_REGS");
+
+        nx = 0;
+        while (q && *q && nx < 32) {
+          char *end;
+
+          xo[nx] = strtoul(q, &end, 0);
+          if (*end != '=')
+            break;
+          xv[nx++] = strtoul(end + 1, &end, 0);
+          q = *end == ',' ? end + 1 : NULL;
+        }
+      }
+      for (int i = 0; i < nx; i++)
+        reg(v, xo[i], xv[i]);
+    }
+    /* XMV200_DUMPREGS=file: the first jobs' register lists, "off=val" */
+    {
+      static int nd;
+      const char *dp = getenv("XMV200_DUMPREGS");
+      FILE *df = dp && nd < 8 ? fopen(dp, "a") : NULL;
+
+      if (df) {
+        fprintf(df, "J %d chn %u %ux%u enc %ux%u idr %d y %08x c %08x\n", nd++,
+                f->chn, f->width, f->height, v->width, v->height, idr, f->y,
+                f->c);
+        for (int i = 0; i < MAX_REGS; i++)
+          if (v->regs[i][1])
+            fprintf(df, "0x%03x=%x\n", i * 4, v->regs[i][0]);
+        fclose(df);
+      }
+    }
     memset(job, 0, sizeof(job));
     job[1] = v->width;
     job[2] = v->height;
@@ -1282,6 +1352,11 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
     job[15] = HDR_ROOM;
     job[16] = idr ? v->qp_i : v->qp;
     job[17] = 0x30;
+    /* as the vendor's (Sofia's) jobs: 2, 0xa0, 4; XMV200_JOB overrides */
+    job[9] = 2;
+    job[19] = 0xa0;
+    job[20] = 4;
+    xmv200_env_words(online ? "XMV200_JOB0" : "XMV200_JOB1", job, 29);
   } else if (e->map == MAP_X533) {
     reg(v, 0x040, !idr);
     reg(v, 0x044, idr ? v->qp_i : v->qp);
@@ -1315,6 +1390,13 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
   if (e->map != MAP_XM232)
     memset(job, 0, sizeof(job));
   job[e->list_word] = (uint32_t)(uintptr_t)v->regs;
+  /* xm232: the OSD's before the lock, with the encoder's size, as the
+   * vendor's */
+  if (e->map == MAP_XM232 && venc_fd >= 0) {
+    uint32_t o[4] = {f->chn, f->y, v->width, v->height};
+
+    ioctl(venc_fd, VENC_OSD232, o);
+  }
   if (ioctl(v->fd_hevc, HEVC_LOCK, 0) < 0)
     return -1;
   /* +0x1000: the vendor's table for a picture, the JPEG's quantisers
@@ -1335,10 +1417,6 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
     uint32_t o[10] = {f->chn, f->y, f->width, f->height};
 
     ioctl(venc_fd, VENC_OSD, o);
-  } else if (e->map == MAP_XM232 && venc_fd >= 0) {
-    uint32_t o[4] = {f->chn, f->y, f->width, f->height};
-
-    ioctl(venc_fd, VENC_OSD232, o);
   }
   if (ioctl(v->fd_hevc, e->job_cmd, job) < 0 ||
       ioctl(v->fd_hevc, e->wait_cmd, job) < 0) {
@@ -1403,6 +1481,8 @@ int xmv200_venc_jpeg232(struct xmv200_venc *v, const struct xmv200_frame *f,
 int xmv200_frame_get(struct xmv200_frame *f) {
   struct venc_rec r;
 
+  if (venc_fd < 0 && xmv200_venc_shared_fd >= 0 && !getenv("XMV200_VENC_OWNFD"))
+    venc_fd = xmv200_venc_shared_fd;
   if (venc_fd < 0)
     venc_fd = open("/dev/venc_info", O_RDWR);
   if (venc_fd < 0)
@@ -1410,8 +1490,14 @@ int xmv200_frame_get(struct xmv200_frame *f) {
   if (engine()->map == MAP_XM232) {
     struct venc_rec48 q;
 
-    if (ioctl(venc_fd, VENC_GET_FRAME48, &q) < 0)
+    memset(&q, 0, sizeof(q)); /* as the vendor's first wait: all zero */
+    if (ioctl(venc_fd, VENC_GET_FRAME48, &q) < 0) {
+      static int told;
+      if (told++ < 3)
+        fprintf(stderr, "libxmv200: venc get (fd %d) failed: %s\n", venc_fd,
+                strerror(errno));
       return -1;
+    }
     f->chn = q.chn;
     f->y = q.y;
     f->c = q.c;

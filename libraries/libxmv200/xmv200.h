@@ -228,6 +228,10 @@ void xmv200_jpeg_destroy(struct xmv200_jpeg *j);
 struct xmv200_frame;
 int xmv200_jpeg_encode(struct xmv200_jpeg *j, const struct xmv200_frame *f,
                        int quality, uint8_t *out, int cap);
+/* The software encoder the XM232 takes (baseline, 4:2:0): an NV12 picture,
+ * the chroma right after the luma's height rows of stride bytes */
+int xmv200_jpeg_nv12(const uint8_t *pic, uint32_t width, uint32_t height,
+                     uint32_t stride, int quality, uint8_t *out, int cap);
 
 /* A picture VPSS queued for a VENC channel (venc.ko's FIFO, every channel's
  * pictures in one queue). Each must be released. */
@@ -239,6 +243,11 @@ struct xmv200_frame {
 };
 int xmv200_frame_get(struct xmv200_frame *f); /* waits up to 2 s */
 void xmv200_frame_release(struct xmv200_frame *f);
+/* A frame's NV12 picture read into dst (stride * height luma, then
+ * stride * ceil(height / 2) chroma), a compressed pool's through its
+ * plain view; the length, or -1 */
+int xmv200_frame_copy(const struct xmv200_frame *f, uint8_t *dst,
+                      uint32_t cap);
 
 /* Auto exposure and white balance of the board's sensors: give it every
  * frame before releasing it (it takes the streams its sensors are in, and
@@ -318,6 +327,7 @@ uint32_t xmv200_osd_color(uint8_t r, uint8_t g, uint8_t b, uint8_t a);
  */
 int xmv200_audio_open(uint32_t rate, int in, int out);
 void xmv200_audio_close(void);
+uint32_t xmv200_audio_rate(void); /* 0: the driver doesn't tell */
 int xmv200_audio_read(int16_t *pcm, int samples);
 int xmv200_audio_write(const int16_t *pcm, int samples);
 int xmv200_audio_queued(void); /* samples not played yet */
