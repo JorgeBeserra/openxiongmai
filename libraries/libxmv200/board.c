@@ -1213,12 +1213,20 @@ static int layout_start(const struct xmv200_layout *l,
   /* XMV200_PTZ=1 (vi_mu.ko mode 0, no splice): sensor 1's channels alone
    * to VENC, every stream from a pool */
   int ptz = getenv("XMV200_PTZ") != NULL;
+  /* XMV200_VB_BUFS: buffers a pool. With two, the encoder holding one
+   * picture leaves VI a single buffer, and a frame that ends while that
+   * one is still queued is dropped (on the A28's PTZ, VBFail took 12.5
+   * fps down to about 8; with four, none) */
+  uint32_t nbufs = getenv("XMV200_VB_BUFS") ?
+      strtoul(getenv("XMV200_VB_BUFS"), NULL, 0) : ptz ? 4 : 2;
 
+  if (nbufs < 2 || nbufs > 8)
+    nbufs = 2;
   for (int s = ptz ? 0 : 1; chip->vi_mu && s < b->n_streams; s++)
     pools[np++] = (struct xmv200_vb_pool){
         b->stream[s].width * b->stream[s].height *
             popcount(b->stream[s].groups) * 3 / 2,
-        2};
+        nbufs};
   if (chip->vi_mu) {
     if (np && xmv200_vb_init_comp(pools, np, 1)) {
       fprintf(stderr, "libxmv200: vb pools failed\n");
@@ -1419,7 +1427,10 @@ ext_isp:
    * channel 3k + o), each sensor's picture scaled to the stream's and
    * spliced with the other sensors' (mode 3); stream o's channel bound to
    * VENC channel o */
-  for (int k = 0; chip->vi_mu && k < n; k++)
+  /* XMV200_PTZ: sensor 0's channels go nowhere; enabled, they hold the
+   * pools' buffers that sensor 1's need (XMV200_PTZ_ALLCHN keeps them) */
+  for (int k = ptz && !getenv("XMV200_PTZ_ALLCHN") ? 1 : 0;
+       chip->vi_mu && k < n; k++)
     for (int s = 0; s < b->n_streams && s < 3; s++) {
       uint32_t chn = 3 * k + s, a[20] = {0, chn, 0, 0, 0, 0,
                                          b->isp.tuning->width,
