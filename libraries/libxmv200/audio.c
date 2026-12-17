@@ -4,10 +4,11 @@
  * PCM through i2s.ko (/dev/ai, /dev/ao; open_i2s.ko is the same), its
  * volume, mute and gain through acodec.ko (/dev/acodec), and G.711.
  *
- * The sample rate is i2s.ko's: on the XM535D1/D2 an ioctl on /dev/ai sets
- * it (0x40044110), elsewhere the module's rate= does at load (8000 by
- * default, as the vendor's). Reads block until as many bytes as asked
- * for are there; writes until there is room.
+ * The sample rate is i2s.ko's: on the XM535D1/D2 and the XM232 an ioctl on
+ * /dev/ai sets it (0x40044110; the XM232 takes 8000 or 16000), elsewhere
+ * the module's rate= does at load (8000 by default, as the vendor's). The
+ * XM232's tells it too (0x80044108). Reads block until as many bytes as
+ * asked for are there; writes until there is room.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -19,6 +20,7 @@
 #include "xmv200.h"
 
 #define AI_SET_RATE 0x40044110
+#define AI_GET_RATE 0x80044108
 #define AO_GET_USED 0x80044105
 #define AC_SET_VOLUME 0x40044101
 #define AC_SET_MUTE 0x40044103
@@ -39,9 +41,20 @@ int xmv200_audio_open(uint32_t rate, int in, int out) {
   fd_ac = open("/dev/acodec", O_RDWR); /* volume and gain, if there */
   if (rate && fd_ai >= 0 && chip &&
       (!strcmp(chip, "xm535d1") || !strcmp(chip, "xm535d2") ||
-       !strcmp(chip, "xm535")))
+       !strcmp(chip, "xm535") || !strcmp(chip, "xm232")))
     ioctl(fd_ai, AI_SET_RATE, &rate);
   return 0;
+}
+
+/* The rate the input runs at, where i2s.ko tells it (the XM232's), else 0 */
+uint32_t xmv200_audio_rate(void) {
+  const char *chip = xmv200_chip_name();
+  uint32_t rate = 0;
+
+  if (fd_ai < 0 || !chip || strcmp(chip, "xm232") ||
+      ioctl(fd_ai, AI_GET_RATE, &rate) < 0)
+    return 0;
+  return rate;
 }
 
 void xmv200_audio_close(void) {
