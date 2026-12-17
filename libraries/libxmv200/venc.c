@@ -1261,7 +1261,16 @@ static int encode(struct xmv200_venc *v, const struct xmv200_frame *f,
     reg(v, 0x408, idr ? 0 : 0x31cf0000 | ramp[k - 1 < 4 ? k - 1 : 4]);
     /* the codec: no register says it but the rate control's +0x3c8 and an
      * H.264 slice header's bits past its last whole byte */
-    reg(v, 0x3c8, v->avc ? 0x29 : 0x1e);
+    /* +0x3c8..+0x3cc: the bounds the engine keeps each macroblock's QP in
+     * (the vendor's: the picture's QP and up to 5 above). Fixed at 41..51
+     * (H.264) they held every picture there whatever the rate control said:
+     * a 1080p IDR of 27 KB at 2 Mbit/s asked. */
+    {
+      uint32_t q = idr ? v->qp_i : v->qp;
+
+      reg(v, 0x3c8, q);
+      reg(v, 0x3cc, q + 5 > 51 ? 51 : q + 5);
+    }
     reg(v, 0x52c, hdr_bits);
     reg(v, 0x530, hdr_nbits);
     /* a snapshot: the engine's JPEG of the same source, to jphys */
